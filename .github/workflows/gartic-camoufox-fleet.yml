@@ -152,7 +152,7 @@ concurrency:
 
 jobs:
   produce:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     env:
       PYTHONUNBUFFERED: "1"
@@ -211,15 +211,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/camoufox
-          key: camoucat-159.0-beta.52-lin-x86_64-182a155b
+          key: camoucat-159.0-beta.52-lin-arm64-a397ff29
 
       - name: Install Camoucat 159.0-beta.52
         if: steps.browser-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          url='https://github.com/daijro/camoucat/releases/download/v159.0-beta.52/camoucat-159.0-beta.52-lin.x86_64.zip'
-          expected='182a155bdab91dde5fc09274a16dcbb252533820a60449ae6fde366893c98dcf'
+          url='https://github.com/daijro/camoucat/releases/download/v159.0-beta.52/camoucat-159.0-beta.52-lin.arm64.zip'
+          expected='a397ff29b969250beb21a427bee110a055c49739c3aca0378721229110c29a45'
           ok=""
           for attempt in 1 2 3 4 5 6; do
             if curl -fL --retry 3 --retry-delay 3 --retry-all-errors -C - \
