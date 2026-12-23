@@ -560,6 +560,7 @@ jobs:
           # One browser mints ~2.7 tok/min however many widgets it holds, so run
           # several, each with its own X display (xdotool has one pointer per display).
           procs='${{ (vars.CAMOUFOX_FLEET_PROCS || '3') }}'
+          pids=()
           for p in $(seq 1 "$procs"); do
           if [[ $p -gt 1 ]]; then Xvfb ":$((98+p))" -screen 0 1280x1024x24 -nolisten tcp >"/tmp/xvfb.$p.log" 2>&1 & sleep 3; fi
           ( DISPLAY=":$((98+p))" python -u 'turnstile-system/token generators/camoufox-fresh/generator_selfheal.py' \
@@ -592,10 +593,11 @@ jobs:
             --rung-min-dwell 240 \
             "${ladder[@]}" "${chrome[@]}" "${alt[@]}" "${geoip[@]}" \
             "${rects[@]}" "${relay[@]}" 2>&1 | tee "/tmp/produce.$p.log" | sed -u "s/^/[p$p] /" ) &
+          pids+=($!)
           done
           # the Report step and the artifact read the merged files
           trap 'cat /tmp/tokens.*.jsonl > /tmp/tokens.jsonl 2>/dev/null; cat /tmp/produce.*.log > /tmp/produce.log 2>/dev/null' EXIT
-          wait
+          wait "${pids[@]}"  # not the Xvfb servers, which never exit
 
       - name: Report
         if: always()
