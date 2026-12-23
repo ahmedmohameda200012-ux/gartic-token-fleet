@@ -431,7 +431,7 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          relay=(); rects=(); ladder=(); chrome=(); alt=()
+          relay=(); rects=(); ladder=(); chrome=(); alt=(); geoip=()
           if [[ '${{ inputs.post_to_relay }}' == 'true' ]]; then
             if [[ -z "${AUTH_SECRET:-}" ]]; then
               echo "post_to_relay=true but CAMOUFOX_AUTH_SECRET is unset" >&2; exit 1
@@ -449,6 +449,12 @@ jobs:
             chrome=(--no-chromium-fallback)
           fi
           if [[ -n "${ALT_EXECUTABLE:-}" ]]; then alt=(--alt-executable "$ALT_EXECUTABLE"); fi
+          # GEOIP. Camoufox auto-enables geoip whenever a proxy is set. On the
+          # VM-tunnel path that triggers a 600010 issuance storm: the clean VM
+          # producers mint at 100% on the same WARP US exits with geoip OFF (no
+          # proxy), so we force it off here too. Flip CAMOUFOX_FLEET_GEOIP=on to
+          # let Camoufox localise the fingerprint to the exit again.
+          if [[ '${{ (vars.CAMOUFOX_FLEET_GEOIP || 'off') }}' != 'on' ]]; then geoip=(--no-geoip); fi
           secs=${{ inputs.duration }}
           # ── CLICK GATE. Validated here rather than left to argparse so a
           # typo'd repo variable says WHICH variable is wrong instead of dying
@@ -526,7 +532,7 @@ jobs:
             --verify-langs 19,2,1,0,5 \
             --collapse-threshold '${{ (vars.CAMOUFOX_FLEET_COLLAPSE || '5') }}' \
             --rung-min-dwell 240 \
-            "${ladder[@]}" "${chrome[@]}" "${alt[@]}" \
+            "${ladder[@]}" "${chrome[@]}" "${alt[@]}" "${geoip[@]}" \
             "${rects[@]}" "${relay[@]}" 2>&1 | tee /tmp/produce.log
 
       - name: Report

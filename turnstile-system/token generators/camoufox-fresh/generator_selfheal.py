@@ -1238,8 +1238,17 @@ async def open_page(args, ladder: "Ladder | None"):
         launch["window"] = (int(width), int(height))
     if proxy_raw:
         launch["proxy"] = parse_proxy(proxy_raw)
-        launch["geoip"] = True
-    if args.geoip:
+        # Camoufox auto-enables geoip whenever a proxy is set, to localise the
+        # fingerprint (timezone/locale/geolocation) to the proxy's exit. On the
+        # VM-tunnel path that HURTS: the clean VM producers run geoip OFF (no
+        # proxy) on the same WARP US exits and mint at 100%, while the same
+        # browser over the SOCKS tunnel with geoip ON gets a 600010 issuance
+        # storm — the geoip localisation over the tunnel produces a fingerprint
+        # Turnstile refuses to challenge. --no-geoip restores the producers'
+        # proven config even when a proxy is present.
+        if not args.no_geoip:
+            launch["geoip"] = True
+    if args.geoip and not args.no_geoip:
         launch["geoip"] = True
     if args.no_ubo:
         # uBlock Origin is Camoufox's ONLY default addon, and on the Oracle VM
@@ -1631,6 +1640,11 @@ async def main() -> int:
                         help="default False: XTEST needs a real window on an X "
                              "display, which is what Xvfb provides")
     parser.add_argument("--geoip", action="store_true")
+    parser.add_argument("--no-geoip", action="store_true",
+                        help="never enable Camoufox geoip, even with a proxy "
+                             "(matches the VM producers, which mint clean on "
+                             "WARP US exits with geoip off; geoip over the "
+                             "SOCKS tunnel triggers a 600010 issuance storm)")
     parser.add_argument("--window", default="1280x1000",
                         help="fixed outer window size WxH ('' = camoufox's "
                              "random one, which can hide a lane off-screen)")
