@@ -338,37 +338,41 @@ jobs:
         run: |
           set -euo pipefail
           sudo systemctl start warp-svc
-          sleep 2
+          sleep 3
 
-          # Register — handle both old (--accept-tos flag) and new (yes pipe) CLI
-          warp-cli --accept-tos registration new 2>&1 \
-            || yes | warp-cli registration new 2>&1 \
-            || true
+          # Every warp-cli call needs --accept-tos or it demands a TTY
+          W="warp-cli --accept-tos"
+
+          # Register
+          $W registration new 2>&1 || true
+          sleep 1
+          echo "--- registration ---"
+          $W registration show 2>&1 || true
 
           # Proxy mode on the desired port
-          warp-cli --accept-tos mode proxy 2>&1 || warp-cli mode proxy 2>&1 || true
-          warp-cli --accept-tos proxy port "$SOCKS_PORT" 2>&1 \
-            || warp-cli proxy port "$SOCKS_PORT" 2>&1 || true
+          $W mode proxy 2>&1 || true
+          $W proxy port "$SOCKS_PORT" 2>&1 || true
+          sleep 1
 
           # Connect
-          warp-cli --accept-tos connect 2>&1 || warp-cli connect 2>&1 || true
+          $W connect 2>&1 || true
 
-          # Wait for connection
+          # Wait for connection — the status check ALSO needs --accept-tos
           connected=""
           for i in $(seq 1 45); do
-            if warp-cli status 2>/dev/null | grep -qi "connected"; then
+            st=$($W status 2>&1 || true)
+            echo "  status[$i]: $st"
+            if echo "$st" | grep -qi "connected"; then
               connected=1; break
             fi
             sleep 2
           done
           if [[ -z "$connected" ]]; then
             echo "WARP-CLI did not connect after 90 s" >&2
-            warp-cli status 2>&1 || true
-            sudo journalctl -u warp-svc --no-pager -n 30 2>&1 || true
+            sudo journalctl -u warp-svc --no-pager -n 40 2>&1 || true
             exit 1
           fi
           echo "warp-cli connected"
-          warp-cli status 2>&1 || true
 
           # Capture exit info — same env vars the rest of the workflow reads
           trace=$(curl -s --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
