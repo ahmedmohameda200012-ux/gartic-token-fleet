@@ -210,8 +210,8 @@ jobs:
         id: browser-cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/camoufox
-          key: camoucat-159.0-beta.52-lin-arm64-a397ff29
+          path: ~/camoucat-159
+          key: camoucat-159.0-beta.52-lin-arm64-a397ff29-v2
 
       - name: Install Camoucat 159.0-beta.52
         if: steps.browser-cache.outputs.cache-hit != 'true'
@@ -229,10 +229,10 @@ jobs:
             echo "attempt $attempt failed; backing off"; sleep $(( attempt * 10 ))
           done
           if [[ -z "$ok" ]]; then echo "could not download camoucat" >&2; exit 1; fi
-          rm -rf "$HOME/.cache/camoufox"; mkdir -p "$HOME/.cache/camoufox"
-          unzip -q /tmp/camoufox.zip -d "$HOME/.cache/camoufox"
-          printf '%s\n' '{"version":"159.0","release":"beta.52"}' > "$HOME/.cache/camoufox/version.json"
-          chmod -R u+rwX,go+rX "$HOME/.cache/camoufox"
+          rm -rf "$HOME/camoucat-159"; mkdir -p "$HOME/camoucat-159"
+          unzip -q /tmp/camoufox.zip -d "$HOME/camoucat-159"
+          printf '%s\n' '{"version":"159.0","build":"beta.52","release":"beta.52","prerelease":true}' > "$HOME/camoucat-159/version.json"
+          chmod -R u+rwX,go+rX "$HOME/camoucat-159"
 
       # RUNG 3. Skipped unless the operator supplies BOTH a URL and its sha256:
       # an unpinned build is an issuance risk, and swapping an acceptance problem
@@ -257,10 +257,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The Python stack must match the VM producers' camoufox-v2 venv. It
+          # builds the fingerprint: 0.4.11 driving the 159 browser got 100%
+          # Turnstile 600010 on 2026-12-23. 0.5.x wipes ~/.cache/camoufox, so
+          # the browser lives outside it.
           python -m pip install --disable-pip-version-check \
-            'camoufox[geoip]==0.4.11' 'playwright==1.59.0'
+            'camoufox[geoip]==0.5.4' 'playwright==1.60.0' \
+            'browserforge==1.2.4' 'apify_fingerprint_datapoints==0.13.0'
           python -c 'import camoufox, geoip2, playwright; print("imports=ok")'
-          "$HOME/.cache/camoufox/camoucat-bin" --version
+          "$HOME/camoucat-159/camoucat-bin" --version
 
       # RUNG 4's browser. continue-on-error because a missing Chromium must
       # degrade the ladder by one rung, never kill a 300-minute producer: the
@@ -523,8 +528,10 @@ jobs:
             --display :99 \
             --no-headless \
             --humanize \
-            --window 1280x1000 \
-            --executable "$HOME/.cache/camoufox/camoucat-bin" \
+            --window 1280x900 \
+            --no-ubo \
+            --lean-prefs \
+            --executable "$HOME/camoucat-159/camoucat-bin" \
             --ff-version 159 \
             --verify-binary /tmp/roomverify \
             --verify-every '${{ (vars.CAMOUFOX_FLEET_VERIFY_EVERY || '90') }}' \
