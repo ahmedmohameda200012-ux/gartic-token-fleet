@@ -305,19 +305,95 @@ jobs:
           /tmp/roomverify -list-rooms 19 | head -3 | sed 's/^/direct_room=/' || \
             echo "direct roster unavailable (expected on some GitHub addresses)"
 
-      # Same tunnel every previous GitHub arm used, so this stays a browser
-      # experiment on one network rather than a browser-and-network experiment.
+      # 2026-12-23: switched from wgcf+wireproxy to the OFFICIAL warp-cli.
+      # Cloudflare now fingerprints wgcf anonymous registrations via wireproxy
+      # differently from the official client — the same browser that mints clean
+      # through warp-cli (VM lanes) got 600010 on every token through wgcf
+      # (GitHub runners). The official client has device identity, telemetry and
+      # a signed handshake that wgcf lacks.
+      - name: Install Cloudflare WARP official client
+        if: inputs.tunnel == 'warp'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          # Try the runner's own codename first; fall back to jammy (22.04) if
+          # Cloudflare hasn't published a package for this release yet.
+          codename=$(lsb_release -cs)
+          installed=""
+          for cn in "$codename" "jammy"; do
+            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $cn main" \
+              | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+            sudo apt-get update -qq 2>&1 || true
+            if sudo apt-get install -y cloudflare-warp 2>&1; then installed=1; break; fi
+            echo "no package for $cn, trying next"
+          done
+          if [[ -z "$installed" ]]; then echo "could not install cloudflare-warp" >&2; exit 1; fi
+          warp-cli --version 2>&1 || echo "warp-cli installed (version query unsupported)"
+
       - name: Bring up Cloudflare WARP
         if: inputs.tunnel == 'warp'
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x experiments/egress/warp_up.sh
-          experiments/egress/warp_up.sh "$SOCKS_PORT" | tee /tmp/warp.txt | sed 's/^/warp_/'
-          echo "PROXY=socks5://127.0.0.1:$SOCKS_PORT" >> "$GITHUB_ENV"
-          echo "EXITIP=$(sed -n 's/^exit_v4=//p' /tmp/warp.txt | tail -1)" >> "$GITHUB_ENV"
-          echo "EXITV6=$(sed -n 's/^exit_ip=//p' /tmp/warp.txt | tail -1)" >> "$GITHUB_ENV"
-          echo "COLO=$(sed -n 's/^colo=//p' /tmp/warp.txt | tail -1)" >> "$GITHUB_ENV"
+          sudo systemctl start warp-svc
+          sleep 2
+
+          # Register — handle both old (--accept-tos flag) and new (yes pipe) CLI
+          warp-cli --accept-tos registration new 2>&1 \
+            || yes | warp-cli registration new 2>&1 \
+            || true
+
+          # Proxy mode on the desired port
+          warp-cli --accept-tos mode proxy 2>&1 || warp-cli mode proxy 2>&1 || true
+          warp-cli --accept-tos proxy port "$SOCKS_PORT" 2>&1 \
+            || warp-cli proxy port "$SOCKS_PORT" 2>&1 || true
+
+          # Connect
+          warp-cli --accept-tos connect 2>&1 || warp-cli connect 2>&1 || true
+
+          # Wait for connection
+          connected=""
+          for i in $(seq 1 45); do
+            if warp-cli status 2>/dev/null | grep -qi "connected"; then
+              connected=1; break
+            fi
+            sleep 2
+          done
+          if [[ -z "$connected" ]]; then
+            echo "WARP-CLI did not connect after 90 s" >&2
+            warp-cli status 2>&1 || true
+            sudo journalctl -u warp-svc --no-pager -n 30 2>&1 || true
+            exit 1
+          fi
+          echo "warp-cli connected"
+          warp-cli status 2>&1 || true
+
+          # Capture exit info — same env vars the rest of the workflow reads
+          trace=$(curl -s --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
+            https://www.cloudflare.com/cdn-cgi/trace || true)
+          exit_ip=$(printf '%s' "$trace" | sed -n 's/^ip=//p')
+          colo=$(printf '%s' "$trace" | sed -n 's/^colo=//p')
+          warp_val=$(printf '%s' "$trace" | sed -n 's/^warp=//p')
+          exit_v4=$(curl -4 -s --max-time 15 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
+            https://api.ipify.org || true)
+
+          echo "exit_ip=${exit_ip:-FAILED}"
+          echo "exit_v4=${exit_v4:-none}"
+          echo "colo=${colo:-unknown}"
+          echo "warp=${warp_val:-unknown}"
+
+          if [[ -z "$exit_ip" || "$warp_val" != "on" ]]; then
+            echo "WARP exit check failed — tunnel is not routing" >&2
+            exit 1
+          fi
+          {
+            echo "PROXY=socks5://127.0.0.1:$SOCKS_PORT"
+            echo "EXITIP=${exit_v4:-$exit_ip}"
+            echo "EXITV6=${exit_ip}"
+            echo "COLO=${colo}"
+          } >> "$GITHUB_ENV"
 
       # ── THE BINDING GATE, on the path the producer will actually use.
       # A verifier that cannot answer REFUSED_token for an obviously bogus token
