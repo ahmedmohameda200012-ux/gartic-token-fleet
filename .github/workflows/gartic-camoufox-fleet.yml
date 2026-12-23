@@ -300,48 +300,94 @@ jobs:
           /tmp/roomverify -list-rooms 19 | head -3 | sed 's/^/direct_room=/' || \
             echo "direct roster unavailable (expected on some GitHub addresses)"
 
-      # Route browser/verify/relay traffic through the Oracle VM's WARP egress.
-      # WHY: a GitHub runner's own egress — direct AS8075, and equally the VM's
-      # raw Oracle datacenter IP — is refused Turnstile ISSUANCE (600010). Only a
-      # Cloudflare WARP exit mints clean. The earlier `ssh -D` dynamic forward
-      # egressed the VM's ROOT netns (the bare Oracle IP 129.80.226.61) and so
-      # 600010'd just the same. Instead we `ssh -L` to a SOCKS proxy the VM runs
-      # INSIDE a WARP network namespace (ghwarp-socks.service -> microsocks in
-      # netns warp3, reachable from the root netns over a veth at 10.244.0.2:1080),
-      # whose outbound goes through a Cloudflare WARP tunnel (104.28.x). The
-      # exit-IP check below fails the job FAST if the tunnel is not on WARP.
-      - name: Set up VM proxy tunnel (WARP egress)
+      # WARP directly on the runner, so each runner has its own exit.
+      - name: Install Cloudflare WARP official client
         if: inputs.tunnel == 'warp'
         shell: bash
         run: |
           set -euo pipefail
-          warp_socks='${{ vars.VM_WARP_SOCKS || '10.244.0.2:1080' }}'
-          echo "${{ secrets.VM_SSH_KEY }}" > /tmp/vm_key
-          chmod 600 /tmp/vm_key
-          ssh -fNL "127.0.0.1:$SOCKS_PORT:$warp_socks" \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
-            -o ServerAliveInterval=60 \
-            -o ServerAliveCountMax=5 \
-            -o ExitOnForwardFailure=yes \
-            -o ConnectTimeout=30 \
-            -i /tmp/vm_key \
-            opc@${{ vars.VM_HOST || '129.80.226.61' }}
-          rm -f /tmp/vm_key
-          sleep 2
-          exitip=$(curl -4 -s --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://api.ipify.org || echo unknown)
-          echo "exit_v4=$exitip"
-          # FAIL FAST: the point is to LEAVE the datacenter network. If the SOCKS
-          # egress is empty, 'unknown', or the VM's own Oracle IP, the WARP netns
-          # is not in the path and every mint will 600010 — don't burn the run.
-          vmhost='${{ vars.VM_HOST || '129.80.226.61' }}'
-          if [[ -z "$exitip" || "$exitip" == unknown || "$exitip" == "$vmhost" ]]; then
-            echo "VM tunnel is NOT on WARP (exit='$exitip'); refusing to mint into a 600010 storm." >&2
-            echo "Check ghwarp-socks.service on the VM and the VM_WARP_SOCKS variable." >&2
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          # Try the runner's own codename first; fall back to jammy (22.04) if
+          # Cloudflare hasn't published a package for this release yet.
+          codename=$(lsb_release -cs)
+          installed=""
+          for cn in "$codename" "jammy"; do
+            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $cn main" \
+              | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+            sudo apt-get update -qq 2>&1 || true
+            if sudo apt-get install -y cloudflare-warp 2>&1; then installed=1; break; fi
+            echo "no package for $cn, trying next"
+          done
+          if [[ -z "$installed" ]]; then echo "could not install cloudflare-warp" >&2; exit 1; fi
+          warp-cli --version 2>&1 || echo "warp-cli installed (version query unsupported)"
+
+      - name: Bring up Cloudflare WARP
+        if: inputs.tunnel == 'warp'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl start warp-svc
+          sleep 3
+
+          # Every warp-cli call needs --accept-tos or it demands a TTY
+          W="warp-cli --accept-tos"
+
+          # Register
+          $W registration new 2>&1 || true
+          sleep 1
+          echo "--- registration ---"
+          $W registration show 2>&1 || true
+
+          # Proxy mode on the desired port
+          $W mode proxy 2>&1 || true
+          $W proxy port "$SOCKS_PORT" 2>&1 || true
+          sleep 1
+
+          # Connect
+          $W connect 2>&1 || true
+
+          # Wait for connection — the status check ALSO needs --accept-tos
+          connected=""
+          for i in $(seq 1 45); do
+            st=$($W status 2>&1 || true)
+            echo "  status[$i]: $st"
+            if echo "$st" | grep -qi "connected"; then
+              connected=1; break
+            fi
+            sleep 2
+          done
+          if [[ -z "$connected" ]]; then
+            echo "WARP-CLI did not connect after 90 s" >&2
+            sudo journalctl -u warp-svc --no-pager -n 40 2>&1 || true
             exit 1
           fi
-          echo "PROXY=socks5://127.0.0.1:$SOCKS_PORT" >> "$GITHUB_ENV"
-          echo "EXITIP=$exitip" >> "$GITHUB_ENV"
+          echo "warp-cli connected"
+
+          # Capture exit info — same env vars the rest of the workflow reads
+          trace=$(curl -s --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
+            https://www.cloudflare.com/cdn-cgi/trace || true)
+          exit_ip=$(printf '%s' "$trace" | sed -n 's/^ip=//p')
+          colo=$(printf '%s' "$trace" | sed -n 's/^colo=//p')
+          warp_val=$(printf '%s' "$trace" | sed -n 's/^warp=//p')
+          exit_v4=$(curl -4 -s --max-time 15 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
+            https://api.ipify.org || true)
+
+          echo "exit_ip=${exit_ip:-FAILED}"
+          echo "exit_v4=${exit_v4:-none}"
+          echo "colo=${colo:-unknown}"
+          echo "warp=${warp_val:-unknown}"
+
+          if [[ -z "$exit_ip" || "$warp_val" != "on" ]]; then
+            echo "WARP exit check failed — tunnel is not routing" >&2
+            exit 1
+          fi
+          {
+            echo "PROXY=socks5://127.0.0.1:$SOCKS_PORT"
+            echo "EXITIP=${exit_v4:-$exit_ip}"
+            echo "EXITV6=${exit_ip}"
+            echo "COLO=${colo}"
+          } >> "$GITHUB_ENV"
 
       # ── THE BINDING GATE, on the path the producer will actually use.
       # A verifier that cannot answer REFUSED_token for an obviously bogus token
