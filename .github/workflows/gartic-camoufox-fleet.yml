@@ -295,17 +295,25 @@ jobs:
           /tmp/roomverify -list-rooms 19 | head -3 | sed 's/^/direct_room=/' || \
             echo "direct roster unavailable (expected on some GitHub addresses)"
 
-      # Route browser traffic through the Oracle VM via SSH tunnel.
-      # GitHub's own WARP exits are blocked (600010 on every attempt, measured
-      # 2026-12-23). The VM's Oracle network is proven clean for Turnstile.
-      - name: Set up VM proxy tunnel
+      # Route browser/verify/relay traffic through the Oracle VM's WARP egress.
+      # WHY: a GitHub runner's own egress — direct AS8075, and equally the VM's
+      # raw Oracle datacenter IP — is refused Turnstile ISSUANCE (600010). Only a
+      # Cloudflare WARP exit mints clean. The earlier `ssh -D` dynamic forward
+      # egressed the VM's ROOT netns (the bare Oracle IP 129.80.226.61) and so
+      # 600010'd just the same. Instead we `ssh -L` to a SOCKS proxy the VM runs
+      # INSIDE a WARP network namespace (ghwarp-socks.service -> microsocks in
+      # netns warp3, reachable from the root netns over a veth at 10.244.0.2:1080),
+      # whose outbound goes through a Cloudflare WARP tunnel (104.28.x). The
+      # exit-IP check below fails the job FAST if the tunnel is not on WARP.
+      - name: Set up VM proxy tunnel (WARP egress)
         if: inputs.tunnel == 'warp'
         shell: bash
         run: |
           set -euo pipefail
+          warp_socks='${{ vars.VM_WARP_SOCKS || '10.244.0.2:1080' }}'
           echo "${{ secrets.VM_SSH_KEY }}" > /tmp/vm_key
           chmod 600 /tmp/vm_key
-          ssh -fND "$SOCKS_PORT" \
+          ssh -fNL "127.0.0.1:$SOCKS_PORT:$warp_socks" \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
             -o ServerAliveInterval=60 \
@@ -316,8 +324,17 @@ jobs:
             opc@${{ vars.VM_HOST || '129.80.226.61' }}
           rm -f /tmp/vm_key
           sleep 2
-          exitip=$(curl -4 -s --max-time 15 --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://api.ipify.org || echo unknown)
+          exitip=$(curl -4 -s --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://api.ipify.org || echo unknown)
           echo "exit_v4=$exitip"
+          # FAIL FAST: the point is to LEAVE the datacenter network. If the SOCKS
+          # egress is empty, 'unknown', or the VM's own Oracle IP, the WARP netns
+          # is not in the path and every mint will 600010 — don't burn the run.
+          vmhost='${{ vars.VM_HOST || '129.80.226.61' }}'
+          if [[ -z "$exitip" || "$exitip" == unknown || "$exitip" == "$vmhost" ]]; then
+            echo "VM tunnel is NOT on WARP (exit='$exitip'); refusing to mint into a 600010 storm." >&2
+            echo "Check ghwarp-socks.service on the VM and the VM_WARP_SOCKS variable." >&2
+            exit 1
+          fi
           echo "PROXY=socks5://127.0.0.1:$SOCKS_PORT" >> "$GITHUB_ENV"
           echo "EXITIP=$exitip" >> "$GITHUB_ENV"
 
