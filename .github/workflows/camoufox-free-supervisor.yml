@@ -107,6 +107,12 @@ on:
     # rather than creating a gap.
     - cron: "*/20 * * * *"
 
+  # Refill as soon as a runner finishes. The cron really fires about hourly and
+  # only 2 job slots are spare, so without this the fleet idles after each cycle.
+  workflow_run:
+    workflows: ["Gartic Camoufox FLEET (supervisor-driven)"]
+    types: [completed]
+
 permissions:
   actions: write
   contents: read
@@ -117,6 +123,11 @@ concurrency:
 
 jobs:
   reconcile:
+    # Only a run that succeeded after a real shift triggers a refill. Refilling on
+    # failures or instant exits is a respawn loop; the cron covers those.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     env:
@@ -154,6 +165,10 @@ jobs:
           RELAY_AUTH: ${{ secrets.RELAY_STATS_AUTH }}
         run: |
           set -euo pipefail
+          if [[ '${{ github.event_name }}' == 'workflow_run' ]]; then
+            lived=$(( $(date -d '${{ github.event.workflow_run.updated_at }}' +%s) - $(date -d '${{ github.event.workflow_run.run_started_at }}' +%s) ))
+            if (( lived < 3600 )); then echo "finished run lived ${lived}s; leaving it to the cron"; exit 0; fi
+          fi
           dry=""
           if [[ '${{ inputs.dry_run }}' == 'true' ]]; then dry="--dry-run"; fi
           # Every knob that the operator may want to turn in a hurry is a repo
