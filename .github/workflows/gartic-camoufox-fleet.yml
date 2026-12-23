@@ -557,9 +557,14 @@ jobs:
           mark=$(printf '%s' "$mark" | tr -cd 'a-z0-9')
           if [[ -n "$mark" ]]; then mark="${mark}-"; fi
           echo "click_gate=$gate click_profile=$prof mark='${mark:-}' label_suffix='${gsfx}${psfx:-}'"
-          python -u 'turnstile-system/token generators/camoufox-fresh/generator_selfheal.py' \
-            --out /tmp/tokens.jsonl \
-            --label "cfxheal-${mark}${{ inputs.tunnel }}-f${{ github.run_number }}$gsfx$psfx" \
+          # One browser mints ~2.7 tok/min however many widgets it holds, so run
+          # several, each with its own X display (xdotool has one pointer per display).
+          procs='${{ (vars.CAMOUFOX_FLEET_PROCS || '3') }}'
+          for p in $(seq 1 "$procs"); do
+          if [[ $p -gt 1 ]]; then Xvfb ":$((98+p))" -screen 0 1280x1024x24 -nolisten tcp >"/tmp/xvfb.$p.log" 2>&1 & sleep 3; fi
+          ( DISPLAY=":$((98+p))" python -u 'turnstile-system/token generators/camoufox-fresh/generator_selfheal.py' \
+            --out "/tmp/tokens.$p.jsonl" \
+            --label "cfxheal-${mark}${{ inputs.tunnel }}-f${{ github.run_number }}$gsfx$psfx-p$p" \
             --click-gate "$gate" \
             --click-profile "$prof" \
             --click-rearm-ms '${{ (vars.CAMOUFOX_FLEET_CLICK_REARM_MS || '8000') }}' \
@@ -571,7 +576,7 @@ jobs:
             --reload-interval 0 \
             --stall-timeout 1500 \
             --diag-every 60 \
-            --display :99 \
+            --display ":$((98+p))" \
             --no-headless \
             --humanize \
             --window 1280x900 \
@@ -586,7 +591,11 @@ jobs:
             --collapse-threshold '${{ (vars.CAMOUFOX_FLEET_COLLAPSE || '5') }}' \
             --rung-min-dwell 240 \
             "${ladder[@]}" "${chrome[@]}" "${alt[@]}" "${geoip[@]}" \
-            "${rects[@]}" "${relay[@]}" 2>&1 | tee /tmp/produce.log
+            "${rects[@]}" "${relay[@]}" 2>&1 | sed -u "s/^/[p$p] /" | tee "/tmp/produce.$p.log" ) &
+          done
+          # the Report step and the artifact read the merged files
+          trap 'cat /tmp/tokens.*.jsonl > /tmp/tokens.jsonl 2>/dev/null; cat /tmp/produce.*.log > /tmp/produce.log 2>/dev/null' EXIT
+          wait
 
       - name: Report
         if: always()
@@ -600,7 +609,7 @@ jobs:
           # ── ISSUANCE and ACCEPTANCE fail for completely different reasons and
           # the fix differs entirely, so they are always reported separately.
           echo "--- ISSUANCE ---"
-          grep -a '^PRODUCER ' /tmp/produce.log 2>/dev/null | tail -1 || \
+          grep -a 'PRODUCER {' /tmp/produce.log 2>/dev/null  || \
             echo 'PRODUCER {"error":"producer emitted no summary"}'
           python3 - <<'PY' || true
           import json, collections
